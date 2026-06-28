@@ -1,0 +1,47 @@
+# CHARLS source data must not be committed.
+CHARLS2018r/
+data/
+raw_data/
+*.dta
+*.sav
+*.rds
+*.Rds
+*.RData
+*.rda
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.feather
+*.zip
+
+# Generated analysis outputs.
+outputs/
+CHARLS_051626.pdf
+*.html
+*.pdf
+*.docx
+*.tex
+*.log
+*.aux
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*_cache/
+*_files/
+
+# Local R/RStudio state.
+.Rhistory
+.RData
+.Rproj.user/
+
+# Jupyter local state.
+.ipynb_checkpoints/
+
+# OS/editor noise.
+.DS_Store
+Thumbs.db

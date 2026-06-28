@@ -1,0 +1,755 @@
+---
+title: "CHARLS 2018 Hearing Loss Survey Weighted Analysis"
+author: Lu Zhou
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  comment = NA
+)
+```
+
+The CHARLS 2018 data used in this study are publicly available to registered users through the China Health and Retirement Longitudinal Study website. The authors are not permitted to redistribute the original CHARLS data files. 
+
+This R file contains the analysis code used to reproduce the tables and figures in the manuscript "Prevalence and Population Burden of Self-Reported Hearing Problems among Middle-Aged and Older Adults in China: A Nationally Representative Study".
+
+# Data Preparation
+
+```{r data-prep}
+required_packages <- c("dplyr", "survey", "haven", "ggplot2")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install required R packages before running this analysis: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+library(dplyr)
+library(survey)
+library(haven)
+library(ggplot2)
+
+data_dir <- "CHARLS2018r"
+output_dir <- file.path("outputs", "manuscript_results")
+tables_dir <- file.path(output_dir, "tables")
+logs_dir <- file.path(output_dir, "survey_output")
+write_outputs <- TRUE
+
+if (write_outputs) {
+  dir.create(tables_dir, recursive = TRUE, showWarnings = FALSE)
+  dir.create(logs_dir, recursive = TRUE, showWarnings = FALSE)
+}
+
+# These helpers keep optional output writing in one place. They only save
+# summaries already calculated below; they do not add any new analyses.
+save_csv <- function(x, filename) {
+  if (write_outputs) {
+    write.csv(x, file.path(tables_dir, filename), row.names = FALSE)
+  }
+  x
+}
+
+save_text <- function(x, filename) {
+  if (write_outputs) {
+    writeLines(capture.output(print(x)), file.path(logs_dir, filename))
+  }
+  x
+}
+
+dat_demo <- read_dta(file.path(data_dir, "Demographic_Background.dta")) %>%
+  select(
+    ID, householdID, communityID,
+    ba000_w2_3,  # gender
+    ba004_w3_1  # year of birth => age
+  )
+
+dat_weight <- read_dta(file.path(data_dir, "Weights.dta")) %>%
+  select(-versionID)
+
+dat_sampleinfo <- read_dta(file.path(data_dir, "Sample_Infor.dta")) %>%
+  select(-versionID)
+
+dat_healthstatus <- read_dta(
+  file.path(data_dir, "Health_Status_and_Functioning.dta")
+) %>%
+  select(ID, householdID, communityID, da005_4_)
+
+input_dimensions <- data.frame(
+  dataset = c("health_status", "sample_information", "weights"),
+  rows = c(nrow(dat_healthstatus), nrow(dat_sampleinfo), nrow(dat_weight)),
+  columns = c(ncol(dat_healthstatus), ncol(dat_sampleinfo), ncol(dat_weight))
+)
+
+save_csv(input_dimensions, "input_dimensions.csv")
+```
+
+```{r merge-files}
+dat_join <- dat_healthstatus %>%
+  left_join(dat_demo) %>%
+  left_join(dat_sampleinfo) %>%
+  left_join(dat_weight)
+
+# Missingness is shown before filtering because the hearing-status missing count # is later used in the sensitivity analysis.
+missing_before_filter <- data.frame(
+  variable = names(dat_join),
+  missing = as.integer(apply(is.na(dat_join), 2, sum))
+)
+
+save_csv(missing_before_filter, "missing_before_filter.csv")
+```
+
+```{r drop-missing-core-variables}
+# Dropping records with missing Hearing Problem (da005_4_) or year of birth (ba004_w3_1).
+dat_join <- dat_join %>%
+  filter(
+    is.na(da005_4_) == FALSE,
+    is.na(ba004_w3_1) == FALSE
+  )
+
+missing_after_core_filter <- data.frame(
+  variable = names(dat_join),
+  missing = as.integer(apply(is.na(dat_join), 2, sum))
+)
+
+save_csv(missing_after_core_filter, "missing_after_core_filter.csv")
+```
+
+```{r impute-weight-by-birth-year}
+weight_average <- dat_join %>%
+  group_by(ba004_w3_1) %>%
+  summarize(
+    HH_weight_mean = mean(HH_weight, na.rm = TRUE),
+    HH_weight_ad1_mean = mean(HH_weight_ad1, na.rm = TRUE),
+    INDV_weight_mean = mean(INDV_weight, na.rm = TRUE),
+    INDV_weight_ad2_mean = mean(INDV_weight_ad2, na.rm = TRUE)
+  )
+
+dat_join <- dat_join %>%
+  left_join(weight_average, by = "ba004_w3_1")
+
+## INDV_weight_ad2_new is the weight actually used later
+## HH_weight_ad1_new is for comparison purpose only
+dat_join <- dat_join %>%
+  mutate(
+    # impute the survey weights by the average by gender and birth-year
+    HH_weight_new = if_else(
+      is.na(HH_weight), 
+      HH_weight_mean, 
+      HH_weight
+    ),
+    HH_weight_ad1_new = if_else(
+      is.na(HH_weight_ad1),
+      HH_weight_ad1_mean,
+      HH_weight_ad1
+    ),
+    INDV_weight_new = if_else(
+      is.na(INDV_weight), 
+      INDV_weight_mean, INDV_weight
+    ),
+    INDV_weight_ad2_new = if_else(
+      is.na(INDV_weight_ad2),
+      INDV_weight_ad2_mean,
+      INDV_weight_ad2
+    )
+  )
+
+missing_after_birth_year_imputation <- data.frame(
+  variable = names(dat_join),
+  missing = as.integer(apply(is.na(dat_join), 2, sum))
+)
+
+save_csv(
+  missing_after_birth_year_imputation,
+  "missing_after_birth_year_imputation.csv"
+)
+
+## check which birth-year that the missing weight data is] from: since they are 
+# all later than 1952, our analysis do not actually use any imputed weights
+dat_join %>%
+  filter(is.na(INDV_weight_ad2_new)) %>%
+  select(ba004_w3_1)
+```
+
+```{r impute-remaining-missing-weights}
+## impute by the average of the previous and succeeding years
+dat_join <- dat_join %>%
+  arrange(ba004_w3_1)
+
+weight_new_cols <- c("HH_weight_new", "HH_weight_ad1_new", "INDV_weight_new", "INDV_weight_ad2_new")
+weight_mean_cols <- c("HH_weight_mean", "HH_weight_ad1_mean", "INDV_weight_mean", "INDV_weight_ad2_mean")
+ind <- which(is.na(dat_join$INDV_weight_ad2_new))
+dat_join[ind, weight_new_cols] <- (dat_join[ind - 1, weight_mean_cols] + dat_join[ind + 1, weight_mean_cols]) / 2
+
+missing_after_final_weight_imputation <- data.frame(
+  variable = names(dat_join),
+  missing = as.integer(apply(is.na(dat_join), 2, sum))
+)
+
+save_csv(
+  missing_after_final_weight_imputation,
+  "missing_after_final_weight_imputation.csv"
+)
+```
+
+## Analytic Sample: restrict the sample to people age >= 45
+
+```{r age-and-sample}
+dat_join$age <- 2018 - dat_join$ba004_w3_1
+
+age_summary <- data.frame(
+  statistic = names(summary(dat_join$age)),
+  value = as.numeric(summary(dat_join$age))
+)
+
+dat45 <- dat_join %>%
+  filter(age >= 45)
+
+dat45$age_group <- cut(
+  dat45$age,
+  breaks = c(45, 55, 65, 75, Inf),
+  right = FALSE,
+  labels = c("45-54", "55-64", "65-74", "75+")
+)
+
+sample_flow <- data.frame(
+  step = c(
+    "Non-missing hearing status and birth year",
+    "Age >= 45 analytic sample"
+  ),
+  n = c(NROW(dat_join), NROW(dat45))
+)
+
+save_csv(age_summary, "age_summary_after_core_filter.csv")
+save_csv(sample_flow, "sample_flow.csv")
+```
+
+# Contingency table with survey weights
+
+```{r table-1-age-gender}
+## Table 1
+c(summary(dat45$age), sd = sd(dat45$age))
+
+table1_gender_age <- dat45 %>%
+  group_by(ba000_w2_3) %>%
+  summarise(
+    avg_age = mean(age),
+    sd_age = sd(age),
+    count = n(),
+    prop = n() / nrow(.)
+  )
+
+table1_age_group <- dat45 %>%
+  group_by(age_group) %>%
+  summarise(
+    avg_age = mean(age),
+    sd_age = sd(age),
+    count = n(),
+    prop = n() / nrow(.)
+  )
+
+save_csv(table1_gender_age, "table1_gender_age_summary.csv")
+save_csv(table1_age_group, "table1_age_group_summary.csv")
+```
+
+```{r table-1-hearing-status}
+table1_hearing_status <- dat45 %>%
+  group_by(da005_4_) %>%
+  summarise(
+    avg_age = mean(age),
+    sd_age = sd(age),
+    count = n(),
+    prop = n() / nrow(.)
+  )
+
+table1_hearing_by_gender <- dat45 %>%
+  group_by(da005_4_, ba000_w2_3) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  mutate(prop = count / sum(count))
+
+table1_hearing_by_age_group <- dat45 %>%
+  group_by(da005_4_, age_group) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  mutate(prop = count / sum(count))
+
+save_csv(table1_hearing_status, "table1_hearing_status_summary.csv")
+save_csv(table1_hearing_by_gender, "table1_hearing_by_gender.csv")
+save_csv(table1_hearing_by_age_group, "table1_hearing_by_age_group.csv")
+```
+
+# Population With Hearing Problems
+We can estimate the population with hearing problems by summing up the individual survey weights.
+
+```{r direct-weighted-population-estimate}
+## the estimated population with hearing problems
+population_age45_plus_direct <- dat45 %>%
+  filter(da005_4_ == 1) %>%
+  summarize(
+    sum(HH_weight_ad1_new),
+    sum(INDV_weight_ad2_new)
+  )
+
+## the estimated population with hearing problems (includes adults younger than 45 years old)
+population_all_ages_direct <- dat_join %>%
+  filter(da005_4_ == 1) %>%
+  summarize(
+    sum(HH_weight_ad1_new),
+    sum(INDV_weight_ad2_new)
+  )
+
+save_csv(population_age45_plus_direct, "direct_population_estimate_age45_plus.csv")
+save_csv(population_all_ages_direct, "direct_population_estimate_all_ages.csv")
+```
+
+We now focus on 45+ adults. Let's estimate the population and prevalence with hearing loss using the R package **survey** , which takes the survey design into account. We also perform Rao-Scott Chi-square tests (Rao & Scott, 1984) to compare prevalence by age group and gender.
+
+```{r add-full-health-file}
+dat_da <- read_dta(file.path(data_dir, "Health_Status_and_Functioning.dta"))
+
+dat45 <- dat45 %>%
+  left_join(dat_da) %>%
+  mutate(
+    da005_4_ = I(da005_4_ == 1),
+    ba000_w2_3 = factor(ba000_w2_3),
+    age_group = factor(age_group)
+  )
+
+analytic_sample_after_health_join <- data.frame(
+  rows = nrow(dat45),
+  columns = ncol(dat45)
+)
+
+save_csv(analytic_sample_after_health_join, "analytic_sample_after_health_join.csv")
+```
+
+```{r survey-design-population-burden-ci}
+design <- svydesign(
+  id = ~ID,
+  weights = ~INDV_weight_ad2_new,
+  data = dat45
+)
+
+## population total estimates and its 95% CI by Hearing Problem (da005_4_)
+survey_total_hearing <- data.frame(svytotal(~da005_4_, data = dat45, design = design))
+save_text(survey_total_hearing, "survey_total_hearing.txt")
+
+population_burden_ci <- data.frame(
+  pop = unname(survey_total_hearing["da005_4_TRUE", "total"]),
+  se = unname(survey_total_hearing["da005_4_TRUE", "SE"])
+) %>% mutate(
+  ci_low = pop - 1.96 * se,
+  ci_high = pop + 1.96 * se
+)
+save_csv(population_burden_ci, "population_burden_ci.csv")
+```
+
+```{r survey-design-by-age-group}
+## population total estimates by age_group
+survey_total_age_group <- data.frame(svytotal(~age_group, data = dat45, design = design))
+save_text(survey_total_age_group, "survey_total_age_group.txt")
+```
+
+## Overall weighted prevalence
+
+```{r table-2-weighted-prevalence-overall}
+## Table 2
+svy_fit <- svymean(~da005_4_, design = design)
+
+table2_overall_prevalence <- rbind(coef(svy_fit), SE(svy_fit))
+table2_overall_prevalence_ci <- confint(svy_fit)
+
+save_text(table2_overall_prevalence, "table2_overall_prevalence.txt")
+save_text(table2_overall_prevalence_ci, "table2_overall_prevalence_ci.txt")
+```
+
+## Survey total population and weighted prevalence by age group
+
+```{r table-3-population-by-age-group}
+table3_population_by_age_group <- svyby(
+  ~da005_4_,
+  ~age_group,
+  design,
+  svytotal,
+  vartype = c("se", "ci")
+)[, c(1, 3, 5, 7, 9)]
+
+save_csv(
+  as.data.frame(table3_population_by_age_group),
+  "table3_population_by_age_group.csv"
+)
+```
+
+```{r table-2-prevalence-by-age-group}
+# calculate survey-weighted prevalence and perform 
+# Chi-squared test (with Rao & Scott adjustment) for by age_group
+table2_prevalence_by_age_group <- svyby(
+  ~da005_4_,
+  ~age_group,
+  design,
+  svymean,
+  vartype = c("se", "ci")
+)[, c(1, 3, 5, 7, 9)]
+
+table2_prevalence_age_group_test <- svychisq(~da005_4_ + age_group, design = design)
+
+save_csv(
+  as.data.frame(table2_prevalence_by_age_group),
+  "table2_prevalence_by_age_group.csv"
+)
+save_text(table2_prevalence_age_group_test, "table2_prevalence_age_group_test.txt")
+```
+
+## Survey weighted prevalence by gender
+
+```{r table-2-prevalence-by-gender}
+## Tables 2 Survey weighted prevalence by gender
+table2_prevalence_by_gender <- svyby(
+  ~da005_4_,
+  ~ba000_w2_3,
+  design,
+  svymean,
+  vartype = c("se", "ci")
+)[, c(1, 3, 5, 7, 9)]
+
+table2_prevalence_gender_test <- svychisq(~da005_4_ + ba000_w2_3, design = design)
+
+save_csv(as.data.frame(table2_prevalence_by_gender), "table2_prevalence_by_gender.csv")
+save_text(table2_prevalence_gender_test, "table2_prevalence_gender_test.txt")
+```
+
+## Survey weighted prevalence by age group and gender
+
+```{r weighted-prevalence-by-age-group-and-gender}
+## Figure 3
+prevalence_by_age_group_and_gender <- svyby(
+  ~da005_4_,
+  ~age_group + ba000_w2_3,
+  design,
+  svymean,
+  vartype = c("se", "ci")
+)[, c(1, 2, 4, 6, 8, 10)]
+
+prevalence_by_age_group_test <- svychisq(~da005_4_ + age_group, design = design)
+
+save_csv(
+  as.data.frame(prevalence_by_age_group_and_gender),
+  "prevalence_by_age_group_and_gender.csv"
+)
+save_text(prevalence_by_age_group_test, "prevalence_by_age_group_test.txt")
+```
+
+## Overall weighted prevalence for age >= 65
+
+```{r prevalence-age-65-plus}
+## Table 2 weighted prevalence for age >= 65
+dat65 <- dat45 %>%
+  filter(age >= 65)
+NROW(dat65)
+
+design65 <- svydesign(
+  id = ~ID,
+  weights = ~INDV_weight_ad2_new,
+  data = dat65
+)
+
+svy_fit <- svymean(~I(da005_4_ == 1), data = dat65, design = design65)
+age65_prevalence <- cbind(coef(svy_fit), se = SE(svy_fit), confint(svy_fit))
+
+age65_total <- data.frame(svytotal(~I(da005_4_ == 1), data = dat65, design = design65))
+age65_total_ci <- data.frame(
+  pop = unname(age65_total["I(da005_4_ == 1)TRUE", "total"]),
+  se = unname(age65_total["I(da005_4_ == 1)TRUE", "SE"])
+) %>% mutate(
+  ci_low = pop - 1.96 * se,
+  ci_high = pop + 1.96 * se
+)
+
+save_csv(as.data.frame(age65_prevalence), "table2_age65_plus_prevalence.csv")
+save_text(age65_total, "table3_age65_plus_population_total.txt")
+save_csv(age65_total_ci, "table3_age65_plus_population_ci.csv")
+```
+
+## Summary tables for self-rated-hearing loss
+
+```{r table-5-self-rated-hearing}
+## Table 5
+dat45h <- dat45 %>%
+  filter(age >= 45, da005_4_ == 1)
+NROW(dat45h)
+
+table5_self_rated_hearing <- dat45h %>%
+  group_by(da039) %>%
+  summarise(
+    avg_age = mean(age),
+    sd_age = sd(age),
+    count = n(),
+    prop = n() / nrow(.)
+  )
+
+table5_cases_by_age_group <- dat45h %>%
+  group_by(age_group) %>%
+  summarise(
+    avg_age = mean(age),
+    sd_age = sd(age),
+    count = n(),
+    prop = n() / nrow(.)
+  )
+
+save_csv(table5_self_rated_hearing, "table5_self_rated_hearing.csv")
+save_csv(table5_cases_by_age_group, "table5_cases_by_age_group.csv")
+```
+
+```{r table-5-da039-survey-cross-tab}
+tab_da039 <- svytable(~da039 + da005_4_, design)
+save_text(tab_da039, "table5_da039_survey_table.txt")
+
+save_text(prop.table(tab_da039, margin = 1), "table5_da039_row_percents.txt")
+save_text(prop.table(tab_da039, margin = 2), "table5_da039_column_percents.txt")
+
+table5_da039_test <- svychisq(~da039 + da005_4_, design = design, statistic = "adjWald")
+save_text(table5_da039_test, "table5_da039_chisq.txt")
+```
+
+# Survey-weighted logistic regression models on Hearing Loss
+We perform survey-weighted multivariable logistic regression models (Lumley & Scott, 2017) to estimate the odds ratio and the corresponding 95% CI.
+
+## Survey-weighted logistic regression by age group
+
+```{r table-4-age-group-model}
+##  Table 4
+svy_fit <- svyglm(
+  da005_4_ ~ age_group,
+  design = design,
+  family = quasibinomial()
+)
+
+table4_age_group_summary <- summary(svy_fit)
+save_text(table4_age_group_summary, "table4_age_group_model_summary.txt")
+```
+
+```{r table-4-age-group-model-or-ci}
+##  Table 4
+beta <- table4_age_group_summary$coeff[, 1]
+se <- table4_age_group_summary$coeff[, 2]
+
+table4_age_group_or <- cbind(
+  beta = exp(beta),
+  se,
+  lower = exp(beta) - 1.96 * exp(beta) * se,
+  upper = exp(beta) + 1.96 * exp(beta) * se
+)[2:4, ]
+
+save_csv(as.data.frame(table4_age_group_or), "table4_age_group_or.csv")
+```
+
+## Survey-weighted logistic regression by age (continuous variable)
+
+```{r table-4-age-continuous-model}
+svy_fit <- svyglm(
+  da005_4_ ~ age,
+  design = design,
+  family = quasibinomial()
+)
+
+table4_age_continuous_summary <- summary(svy_fit)
+save_text(table4_age_continuous_summary, "table4_age_continuous_model_summary.txt")
+```
+
+```{r table-4-age-continuous-model-or-ci}
+beta <- table4_age_continuous_summary$coeff[, 1]
+se <- table4_age_continuous_summary$coeff[, 2]
+
+table4_age_continuous_or <- cbind(
+  beta = exp(beta),
+  se,
+  lower = exp(beta) - 1.96 * exp(beta) * se,
+  upper = exp(beta) + 1.96 * exp(beta) * se
+)
+
+save_csv(as.data.frame(table4_age_continuous_or), "table4_age_continuous_or.csv")
+```
+
+## Survey-weighted logistic regression by gender
+
+```{r table-4-gender-model}
+svy_fit <- svyglm(
+  da005_4_ ~ ba000_w2_3,
+  design = design,
+  family = quasibinomial()
+)
+
+table4_gender_summary <- summary(svy_fit)
+save_text(table4_gender_summary, "table4_gender_model_summary.txt")
+```
+
+```{r table-4-gender-model-or-ci}
+beta <- table4_gender_summary$coeff[, 1]
+se <- table4_gender_summary$coeff[, 2]
+
+table4_gender_or <- cbind(
+  beta = exp(beta),
+  se,
+  lower = exp(beta) - 1.96 * exp(beta) * se,
+  upper = exp(beta) + 1.96 * exp(beta) * se
+)
+
+save_csv(as.data.frame(table4_gender_or), "table4_gender_or.csv")
+```
+
+# Sensitivity Analysis
+Reproduces all numbers in the manuscript's "Sensitivity Analysis" paragraph.
+Assumes `dat_join` (pre-age-filter) and `dat45` / `design` (age >= 45,
+survey weights) already exist from the upstream data-prep section.
+
+```{r sensitivity-missing-hearing}
+# ---- 1. Characterize missingness on the hearing variable -------------------
+# Use the merged, pre-filter dataset (dat_join was created before dropping NA on da005_4_). 
+# If only the post-filter object survives in your workflow, re-load `health` and re-join to recover the missing rows.
+
+dat_pre <- dat_healthstatus %>%
+  left_join(dat_demo, by = c("ID", "householdID", "communityID")) %>%
+  left_join(dat_sampleinfo, by = c("ID", "householdID", "communityID")) %>%
+  left_join(dat_weight, by = c("ID", "householdID", "communityID")) %>%
+  mutate(age = 2018 - ba004_w3_1)
+
+n_total_with_age <- sum(!is.na(dat_pre$ba004_w3_1))
+n_missing_hp <- sum(is.na(dat_pre$da005_4_))
+
+cat(sprintf(
+  "Missing on da005_4_: %d (%.1f%% of total %d)\n",
+  n_missing_hp,
+  100 * n_missing_hp / nrow(dat_pre),
+  nrow(dat_pre)
+))
+
+## Mean age: missing vs non-missing
+age_compare <- dat_pre %>%
+  filter(!is.na(ba004_w3_1)) %>%
+  mutate(missing_hp = is.na(da005_4_)) %>%
+  group_by(missing_hp) %>%
+  summarise(mean_age = mean(age), n = n())
+save_csv(age_compare, "sensitivity_missing_hearing_age_compare.csv")
+```
+
+```{r sensitivity-missing-hearing-sensitivity}
+missing_hearing_sensitivity <- data.frame(
+  missing_hearing_n = n_missing_hp,
+  missing_hearing_pct = 100 * n_missing_hp / nrow(dat_pre),
+  total_n = nrow(dat_pre)
+)
+
+save_csv(missing_hearing_sensitivity, "sensitivity_missing_hearing_summary.csv")
+```
+
+```{r sensitivity-best-worst-case}
+# ---- 2. Best-case / worst-case bounds --------------------------------------
+n_cases <- sum(dat45$da005_4_)
+n_noncases <- nrow(dat45) - n_cases
+n_missing <- n_missing_hp
+N <- n_cases + n_noncases + n_missing
+
+prev_best <- n_cases / N
+prev_worst <- (n_cases + n_missing) / N
+
+cat(sprintf(
+  "\nBest-case prevalence  (missing -> non-cases): %.2f%%\n",
+  100 * prev_best
+))
+cat(sprintf(
+  "Worst-case prevalence (missing -> cases    ): %.2f%%\n",
+  100 * prev_worst
+))
+
+## from svytotal on age_group, or survey total pop / survey weighted prevalence
+base_total_pop <- sum(survey_total_age_group[,"total"])
+if (base_total_pop != unname(population_burden_ci[1, "pop"])/unname(table2_overall_prevalence[1, "da005_4_TRUE"])) stop("svytotal on age_group should match with survey total pop / survey weighted")
+
+cat(sprintf(
+  "Base population : %5.1f million\n",
+  base_total_pop / 1e6
+))
+cat(sprintf(
+  "Best-case population : %5.1f million\n",
+  base_total_pop * prev_best / 1e6
+))
+cat(sprintf(
+  "Worst-case population: %5.1f million\n",
+  base_total_pop * prev_worst / 1e6
+))
+
+sensitivity_bounds <- data.frame(
+  scenario = c("Best case: missing treated as non-cases", "Worst case: missing treated as cases"),
+  prevalence_pct = 100 * c(prev_best, prev_worst),
+  population_millions = base_total_pop * c(prev_best, prev_worst) / 1e6
+)
+
+save_csv(sensitivity_bounds, "sensitivity_best_worst_case_bounds.csv")
+```
+
+```{r sensitivity-valid-weights}
+# ---- 3. Restrict to participants with valid (non-imputed) weights ----------
+# CHARLS provides a `crosssection` flag that identifies participants with valid 
+# cross-sectional sampling weights -- exactly same count as in our age>=45 sample, 
+# identical to the set with non-missing INDV_weight_ad2.
+
+dat_valid <- dat45 %>%
+  filter(crosssection == 1)
+
+cat(sprintf(
+  "\nRestricted sample (crosssection==1, age>=45): n = %d\n",
+  nrow(dat_valid)
+))
+
+design_valid <- svydesign(
+  id = ~ID,
+  weights = ~INDV_weight_ad2,
+  data = dat_valid
+)
+
+fit_overall <- svymean(~da005_4_, design = design_valid)
+ci_overall <- confint(fit_overall)
+
+cat(sprintf(
+  "Overall weighted prevalence: %.2f%% (95%% CI: %.2f-%.2f%%)\n",
+  100 * coef(fit_overall)["da005_4_TRUE"],
+  100 * ci_overall["da005_4_TRUE", 1],
+  100 * ci_overall["da005_4_TRUE", 2]
+))
+
+save_text(fit_overall, "sensitivity_valid_weights_overall_prevalence.txt")
+save_text(ci_overall, "sensitivity_valid_weights_overall_ci.txt")
+```
+
+```{r sensitivity-valid-weights-age-prevalence}
+fit_age <- data.frame(svyby(
+  ~da005_4_,
+  ~age_group,
+  design_valid,
+  svymean,
+  vartype = c("se", "ci")
+))
+
+save_csv(fit_age, "sensitivity_valid_weights_age_prevalence.csv")
+```
+
+# Session Information
+```{r session-info}
+sessionInfo()
+```
