@@ -1,0 +1,1079 @@
+---
+title: "CHARLS 2018 Self-Reported Hearing Problems: Revised Survey-Weighted Analysis"
+author: Lu Zhou, Changgeng Mo
+date: "27 November 2026"
+output:
+  html_document:
+    self_contained: true
+    mathjax: null
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  comment = NA
+)
+```
+
+Registered users may obtain the survey files directly from CHARLS. To reproduce all results, point `CHARLS_DATA_DIR` to the directory containing the four 2018 Stata files read below and `CHARLS_PSU_FILE` to the 2013 community-level `PSU.dta`. Set both paths before rendering in R with `rmarkdown::render("CHARLS_hearing.Rmd")`. The HTML report and exported files contain aggregate results.
+
+This R file contains the analysis code used to reproduce the tables and figures in the revised manuscript "Prevalence and Population Burden of Self-Reported Hearing Problems among Middle-Aged and Older Adults in China: A Nationally Representative Study" (PAGE-D-26-00145).
+
+Individual-level analysis requires registered access to CHARLS. Age is measured in calendar years through the Wave 4 birth-year questions. County clusters and positive individual cross-sectional weights are used throughout.
+
+Age follows the 2018 household questionnaire (Section B, p. 6). We use the birth year recorded on the identification card when the respondent confirms it is their actual birthday. We use the separately reported birth year when the ID birthday is incorrect or unavailable. Age is 2018 minus the selected birth year.
+
+# Data Preparation
+
+```{r data-prep}
+required_packages <- c("dplyr", "survey", "haven", "ggplot2")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install required R packages before running this analysis: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+library(dplyr)
+library(survey)
+library(haven)
+library(ggplot2)
+
+# Folder with the CHARLS 2018 .dta files, and the community file PSU.dta from
+# the CHARLS 2013 release. Edit these two lines, or set the environment
+# variables CHARLS_DATA_DIR and CHARLS_PSU_FILE.
+data_dir <- Sys.getenv("CHARLS_DATA_DIR", unset = "CHARLS2018r")
+psu_file <- Sys.getenv("CHARLS_PSU_FILE", unset = file.path("CHARLS2013", "PSU.dta"))
+
+output_dir <- file.path("outputs", "revision_results")
+tables_dir <- file.path(output_dir, "tables")
+figures_dir <- file.path(output_dir, "figures")
+write_outputs <- TRUE
+
+if (write_outputs) {
+  dir.create(tables_dir, recursive = TRUE, showWarnings = FALSE)
+  dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+}
+
+# This helper keeps optional output writing in one place. It only saves
+# summaries already calculated below; it does not add any new analyses.
+save_csv <- function(x, filename) {
+  if (write_outputs) {
+    write.csv(x, file.path(tables_dir, filename), row.names = FALSE)
+  }
+  invisible(x)
+}
+
+id_vars <- c("ID", "householdID", "communityID")
+```
+
+```{r read-2018-files}
+dat_demo <- read_dta(file.path(data_dir, "Demographic_Background.dta")) %>%
+  select(
+    ID, householdID, communityID,
+    ba000_w2_3,  # gender
+    ba004_w3, ba004_w3_1, ba005_w4, ba002_1,  # ID birth year and confirmation or alternate report
+    bd001_w2_4,  # highest level of education
+    be001        # marital status
+  )
+
+dat_weight <- read_dta(file.path(data_dir, "Weights.dta")) %>%
+  select(-versionID)
+
+dat_sampleinfo <- read_dta(file.path(data_dir, "Sample_Infor.dta")) %>%
+  select(-versionID)
+
+dat_healthstatus <- read_dta(
+  file.path(data_dir, "Health_Status_and_Functioning.dta")
+) %>%
+  select(
+    ID, householdID, communityID,
+    da005_4_,        # hearing problem, asked in 2018 (1 = yes, 2 = no)
+    zdisability_4_,  # preloaded: hearing problem reported at an earlier wave
+    da006_w4_4_,     # confirmation item for a prior report (1 = year given, 99 = never had it)
+    da038_w4,        # usually wears a hearing aid (1 = yes, 2 = no)
+    da039            # self-rated hearing (1 excellent ... 5 poor)
+  )
+
+input_dimensions <- data.frame(
+  dataset = c("health_status", "demographic", "sample_information", "weights"),
+  rows = c(nrow(dat_healthstatus), nrow(dat_demo), nrow(dat_sampleinfo), nrow(dat_weight)),
+  columns = c(ncol(dat_healthstatus), ncol(dat_demo), ncol(dat_sampleinfo), ncol(dat_weight))
+)
+
+save_csv(input_dimensions, "input_dimensions.csv")
+```
+
+```{r merge-files}
+dat_all <- dat_healthstatus %>%
+  left_join(dat_demo, by = id_vars) %>%
+  left_join(dat_sampleinfo, by = id_vars) %>%
+  left_join(dat_weight, by = id_vars) %>%
+  # Stata value labels are dropped so that codes can be compared as numbers
+  mutate(across(where(is.labelled), as.numeric)) %>%
+  mutate(communityID = as.character(communityID))
+
+# The merge must not add rows
+stopifnot(nrow(dat_all) == nrow(dat_healthstatus))
+
+dat_all <- dat_all %>%
+  mutate(
+    age = 2018 - case_when(
+      ba005_w4 == 1 ~ ba004_w3_1,
+      ba005_w4 == 2 | ba004_w3 %in% c(2, 3) ~ ba002_1,
+      TRUE ~ NA_real_
+    ),
+    age_group = cut(
+      age,
+      breaks = c(45, 55, 65, 75, Inf),
+      right = FALSE,
+      labels = c("45-54", "55-64", "65-74", "75+")
+    ),
+    sex = factor(ba000_w2_3, levels = 1:2, labels = c("Male", "Female")),
+    # The county is the first-stage sampling unit of CHARLS. It is the first
+    # six digits of communityID (150 counties, 3 communities in each).
+    county = substr(communityID, 1, 6)
+  )
+```
+
+## Education, marital status, self-rated hearing, hearing-aid use
+
+```{r recode-covariates}
+dat_all <- dat_all %>%
+  mutate(
+    edu = case_when(
+      bd001_w2_4 == 1 ~ "No formal education",
+      bd001_w2_4 %in% 2:4 ~ "Primary school or less",
+      bd001_w2_4 == 5 ~ "Middle school",
+      bd001_w2_4 >= 6 ~ "High school or above"
+    ),
+    edu = factor(edu, levels = c(
+      "No formal education", "Primary school or less",
+      "Middle school", "High school or above"
+    )),
+    marital = case_when(
+      be001 %in% 1:2 ~ "Married",
+      be001 %in% 3:4 ~ "Separated or divorced",
+      be001 == 5 ~ "Widowed",
+      be001 == 6 ~ "Never married"
+    ),
+    marital = factor(marital, levels = c(
+      "Married", "Separated or divorced", "Widowed", "Never married"
+    )),
+    hearing_aid = case_when(
+      da038_w4 == 1 ~ 1,
+      da038_w4 == 2 ~ 0
+    ),
+    # Self-rated hearing: codes outside 1-5 ("don't know") are set to missing
+    srh = factor(
+      ifelse(da039 %in% 1:5, da039, NA),
+      levels = 1:5,
+      labels = c("Excellent", "Very good", "Good", "Fair", "Poor")
+    ),
+    # Missing self-ratings stay missing in the two indicators below
+    fair_or_poor = ifelse(is.na(srh), NA, as.numeric(srh %in% c("Fair", "Poor"))),
+    poor = ifelse(is.na(srh), NA, as.numeric(srh == "Poor"))
+  )
+```
+
+## Urban or rural residence and region (PSU.dta, CHARLS 2013 release)
+
+The 2018 release has no province or urban/rural classification of the sampled community. Both are in `PSU.dta` of the CHARLS 2013 release, which lists the 450 sampled communities. This file is needed only for these two covariates. The outcome, the weights, and the county clustering do not use it.
+
+```{r read-psu}
+has_psu <- file.exists(psu_file)
+if (!has_psu) stop("Set CHARLS_PSU_FILE to the 2013 community PSU.dta before rendering.")
+
+if (has_psu) {
+  # Province names are stored in Chinese (GBK). They are matched on their first
+  # two characters, written here as Unicode escapes so that this file stays ASCII.
+  east <- c(
+    "\u5317\u4eac", "\u5929\u6d25", "\u6cb3\u5317", "\u4e0a\u6d77", "\u6c5f\u82cf",
+    "\u6d59\u6c5f", "\u798f\u5efa", "\u5c71\u4e1c", "\u5e7f\u4e1c", "\u6d77\u5357"
+  ) # Beijing, Tianjin, Hebei, Shanghai, Jiangsu, Zhejiang, Fujian, Shandong, Guangdong, Hainan
+  central <- c(
+    "\u5c71\u897f", "\u5b89\u5fbd", "\u6c5f\u897f", "\u6cb3\u5357", "\u6e56\u5317", "\u6e56\u5357"
+  ) # Shanxi, Anhui, Jiangxi, Henan, Hubei, Hunan
+  northeast <- c(
+    "\u8fbd\u5b81", "\u5409\u6797", "\u9ed1\u9f99"
+  ) # Liaoning, Jilin, Heilongjiang
+
+  dat_psu <- read_dta(psu_file, encoding = "GBK") %>%
+    mutate(
+      communityID = as.character(communityID),
+      province_prefix = substr(province, 1, 2),
+      # National Bureau of Statistics four-region grouping; all other provinces are West
+      region = case_when(
+        province_prefix %in% east ~ "East",
+        province_prefix %in% central ~ "Central",
+        province_prefix %in% northeast ~ "Northeast",
+        TRUE ~ "West"
+      ),
+      region = factor(region, levels = c("East", "Central", "West", "Northeast")),
+      # urban_nbs: National Bureau of Statistics classification of the community
+      urban_rural = factor(urban_nbs, levels = c(1, 0), labels = c("Urban", "Rural"))
+    )
+
+  stopifnot(nrow(dat_psu) == 450)
+
+  # Province-to-region lookup, saved so that the grouping can be checked
+  save_csv(
+    dat_psu %>% count(province, region, name = "communities") %>% arrange(region, province),
+    "province_region_lookup.csv"
+  )
+
+  dat_all <- dat_all %>%
+    left_join(dat_psu %>% select(communityID, region, urban_rural), by = "communityID")
+
+  # Every 2018 community must be found in the PSU file
+  stopifnot(!anyNA(dat_all$region), !anyNA(dat_all$urban_rural))
+
+  dat_psu %>% count(region, name = "communities")
+} else {
+  message(
+    "PSU.dta not found at '", psu_file, "'. ",
+    "Chunks that use urban/rural residence or region are skipped."
+  )
+}
+```
+
+# Hearing-Problem Outcome Reconstructed From the Questionnaire Routing
+
+The disability item DA005 ("Do you have one of the following disabilities? ... hearing problem") is not asked of every respondent in 2018. The 2018 household questionnaire (Section D, pp. 64-66) routes it as follows:
+
+- Respondents who reported the hearing problem at an earlier wave and already gave the year of onset are **not asked DA005 again**. Their status is carried in the preloaded variable `zdisability_4_ = 1`, and `da005_4_` is blank.
+- Respondents who reported it at an earlier wave without a year of onset are asked the confirmation item DA006_W4 ("our records show that you have had a hearing problem; in what year ...?"), which has the option "never had it" (code 99).
+- Everyone else (new respondents, and re-interviewed respondents with no earlier report) is asked DA005.
+
+The routing explains nearly all blank DA005 responses. Records with undeterminable status are counted in the sample flow below.
+
+```{r hearing-routing}
+dat_all <- dat_all %>%
+  mutate(
+    # Answer given to DA005 in 2018
+    hp_asked_2018 = case_when(
+      da005_4_ == 1 ~ 1,
+      da005_4_ == 2 ~ 0
+    ),
+    route = case_when(
+      !is.na(da005_4_) ~ "Asked DA005 in 2018",
+      zdisability_4_ == 1 & da006_w4_4_ %in% 1 ~ "Prior-wave report, confirmed in DA006_W4",
+      zdisability_4_ == 1 & da006_w4_4_ %in% 99 ~ "Prior-wave report, denied in DA006_W4",
+      zdisability_4_ == 1 ~ "Prior-wave report carried forward (DA005 skipped)",
+      TRUE ~ "Not determinable"
+    ),
+    # Reconstructed outcome used in the revised analysis
+    hp = case_when(
+      route == "Asked DA005 in 2018" ~ hp_asked_2018,
+      route == "Prior-wave report, confirmed in DA006_W4" ~ 1,
+      route == "Prior-wave report carried forward (DA005 skipped)" ~ 1,
+      route == "Prior-wave report, denied in DA006_W4" ~ 0
+    ),
+    carried_forward = as.numeric(route == "Prior-wave report carried forward (DA005 skipped)")
+  )
+```
+
+```{r hearing-routing-check-all-respondents}
+# All 2018 respondents with the health module: how many blanks on DA005 are
+# explained by a prior-wave report?
+blank_da005 <- dat_all %>%
+  filter(is.na(da005_4_)) %>%
+  summarise(
+    blank_da005 = n(),
+    with_prior_wave_report = sum(zdisability_4_ %in% 1),
+    not_explained = sum(!zdisability_4_ %in% 1)
+  )
+
+save_csv(blank_da005, "routing_blank_da005_all_respondents.csv")
+```
+
+# Analytic Sample and Survey Design
+
+```{r analytic-sample}
+dat_valid45 <- dat_all %>% filter(!is.na(age), age >= 45, crosssection == 1,
+                                    is.finite(INDV_weight_ad2), INDV_weight_ad2 > 0)
+dat45 <- dat_valid45 %>% filter(!is.na(hp))
+asked45 <- dat_valid45 %>% filter(!is.na(hp_asked_2018))
+
+sample_flow <- data.frame(
+  step = c(
+    "CHARLS 2018 respondents with the health module",
+    "Birth year missing (excluded)",
+    "Aged 45 years or older",
+    "Without valid cross-sectional weight (excluded)",
+    "With valid cross-sectional weight",
+    "Hearing-problem status not determinable (excluded)",
+    "Analytic sample",
+    "  asked DA005 in 2018",
+    "  prior-wave report carried forward",
+    "  prior-wave report confirmed in DA006_W4",
+    "  prior-wave report denied in DA006_W4"
+  ),
+  n = c(
+    nrow(dat_all),
+    sum(is.na(dat_all$age)),
+    sum(dat_all$age >= 45, na.rm = TRUE),
+    sum(dat_all$age >= 45, na.rm = TRUE) - nrow(dat_valid45),
+    nrow(dat_valid45),
+    sum(is.na(dat_valid45$hp)),
+    nrow(dat45),
+    sum(dat45$route == "Asked DA005 in 2018"),
+    sum(dat45$route == "Prior-wave report carried forward (DA005 skipped)"),
+    sum(dat45$route == "Prior-wave report, confirmed in DA006_W4"),
+    sum(dat45$route == "Prior-wave report, denied in DA006_W4")
+  )
+)
+
+save_csv(sample_flow, "sample_flow.csv")
+knitr::kable(sample_flow)
+```
+
+```{r survey-design}
+design <- svydesign(
+  id = ~county,
+  weights = ~INDV_weight_ad2,
+  data = dat45
+)
+
+# Age-gender categories for Table 2 and Figure 2
+design <- update(design, age_sex = interaction(age_group, sex, sep = " "))
+
+c(counties = length(unique(dat45$county)), communities = length(unique(dat45$communityID)))
+```
+
+```{r covariate-list}
+# Covariates used in Tables 1 and 2 and in Model 2. Residence and region are
+# available only when PSU.dta was found.
+covariates <- c("edu", "marital")
+if (has_psu) {
+  covariates <- c("edu", "urban_rural", "region", "marital")
+}
+
+missing_covariates <- sapply(
+  dat45[, c(covariates, "hearing_aid", "srh")],
+  function(x) sum(is.na(x))
+)
+missing_covariates
+```
+
+# Table 1: Sample Characteristics
+
+Counts are unweighted. Percentages and mean age are survey-weighted. Groups are compared with the Rao-Scott design-adjusted chi-square test (`svychisq` with its default second-order correction).
+
+```{r table-1}
+# Unweighted counts and weighted column percentages of one variable by hearing problem
+table1_block <- function(variable) {
+  formula_by_hp <- as.formula(paste0("~", variable, " + hp"))
+  formula_alone <- as.formula(paste0("~", variable))
+
+  counts <- table(dat45[[variable]], dat45$hp)
+  weighted_by_hp <- svytable(formula_by_hp, design)
+  column_pct <- 100 * prop.table(weighted_by_hp, margin = 2)
+  total_pct <- 100 * prop.table(svytable(formula_alone, design))
+  test <- svychisq(formula_by_hp, design)
+
+  data.frame(
+    variable = variable,
+    level = rownames(counts),
+    n_total = as.integer(rowSums(counts)),
+    pct_total = as.numeric(total_pct),
+    n_hearing_problem = as.integer(counts[, "1"]),
+    pct_hearing_problem = as.numeric(column_pct[, "1"]),
+    n_no_hearing_problem = as.integer(counts[, "0"]),
+    pct_no_hearing_problem = as.numeric(column_pct[, "0"]),
+    rao_scott_p = as.numeric(test$p.value)
+  )
+}
+
+table1 <- do.call(
+  rbind,
+  lapply(c("age_group", "sex", covariates, "hearing_aid"), table1_block)
+)
+
+save_csv(table1, "table1_characteristics.csv")
+knitr::kable(table1, digits = c(0, 0, 0, 1, 0, 1, 0, 1, 4))
+```
+
+```{r table-1-mean-age}
+age_overall <- svymean(~age, design)
+age_by_hp <- svyby(~age, ~hp, design, svymean)
+
+table1_mean_age <- data.frame(
+  group = c("All", "No hearing problem", "Hearing problem"),
+  mean_age = c(coef(age_overall)[[1]], age_by_hp$age),
+  se = c(SE(age_overall)[[1]], age_by_hp$se)
+)
+
+# Weighted percentage female, quoted in the abstract and in Sample Characteristics
+pct_female <- 100 * coef(svymean(~I(as.numeric(sex == "Female")), design))[[1]]
+
+save_csv(table1_mean_age, "table1_mean_age.csv")
+knitr::kable(table1_mean_age, digits = 2)
+pct_female
+```
+
+# Table 2: Weighted Prevalence
+
+```{r prevalence-helpers}
+# Prevalence of `outcome` in the whole design or in a subset of it
+prevalence_overall <- function(design, label, outcome = "hp") {
+  f <- as.formula(paste0("~", outcome))
+  y <- design$variables[[outcome]]
+  fit <- svymean(f, design, na.rm = TRUE)
+  ci <- confint(fit)
+  data.frame(
+    group = label,
+    level = "Overall",
+    n = sum(!is.na(y)),
+    cases = sum(y, na.rm = TRUE),
+    prev = 100 * coef(fit)[[1]],
+    lcl = 100 * ci[1],
+    ucl = 100 * ci[2]
+  )
+}
+
+# Prevalence of `outcome` within each level of `by`
+prevalence_by <- function(design, by, outcome = "hp") {
+  f <- as.formula(paste0("~", outcome))
+  fit <- svyby(f, as.formula(paste0("~", by)), design, svymean, vartype = "ci", na.rm = TRUE)
+  counts <- design$variables %>%
+    filter(!is.na(.data[[outcome]])) %>%
+    group_by(.data[[by]]) %>%
+    summarise(n = n(), cases = sum(.data[[outcome]]), .groups = "drop")
+  data.frame(
+    group = by,
+    level = as.character(fit[[by]]),
+    n = counts$n,
+    cases = counts$cases,
+    prev = 100 * fit[[outcome]],
+    lcl = 100 * fit$ci_l,
+    ucl = 100 * fit$ci_u
+  )
+}
+```
+
+```{r table-2}
+# Subgroups aged 60+ and 65+ are estimated as domains of the full design
+design60 <- subset(design, age >= 60)
+design65 <- subset(design, age >= 65)
+
+table2 <- rbind(
+  prevalence_overall(design, ""),
+  prevalence_by(design, "age_group"),
+  prevalence_by(design, "sex"),
+  prevalence_by(design, "age_sex"),
+  do.call(rbind, lapply(covariates, function(v) prevalence_by(design, v))),
+  prevalence_overall(design65, "Age 65+"),
+  prevalence_overall(design60, "Age 60+")
+)
+
+save_csv(table2, "table2_prevalence.csv")
+knitr::kable(table2, digits = c(0, 0, 0, 0, 1, 1, 1))
+```
+
+```{r table-2-tests}
+# Rao-Scott tests of prevalence by age group and by gender
+test_age_group <- svychisq(~age_group + hp, design)
+test_sex <- svychisq(~sex + hp, design)
+
+# Linear trend across the four age groups (age group entered as a score, adjusted for gender)
+fit_trend <- svyglm(hp ~ as.numeric(age_group) + sex, design = design, family = quasibinomial())
+
+table2_tests <- data.frame(
+  test = c("Rao-Scott, age group", "Rao-Scott, gender", "Linear trend across age groups"),
+  p_value = c(
+    test_age_group$p.value,
+    test_sex$p.value,
+    summary(fit_trend)$coefficients["as.numeric(age_group)", "Pr(>|t|)"]
+  )
+)
+
+save_csv(table2_tests, "table2_tests.csv")
+table2_tests
+```
+
+# Table 3: Population Burden
+
+```{r table-3}
+# Weighted population and weighted number with a hearing problem in one domain
+burden_row <- function(design, label) {
+  fit <- svytotal(~hp, design)
+  ci <- confint(fit)
+  data.frame(
+    group = label,
+    population_M = sum(weights(design)) / 1e6,
+    cases_M = coef(fit)[[1]] / 1e6,
+    lcl_M = ci[1] / 1e6,
+    ucl_M = ci[2] / 1e6
+  )
+}
+
+table3 <- rbind(
+  do.call(rbind, lapply(levels(dat45$age_group), function(g) {
+    burden_row(subset(design, age_group == g), g)
+  })),
+  burden_row(design65, "65+"),
+  burden_row(design, "Total 45+")
+)
+
+save_csv(table3, "table3_burden.csv")
+knitr::kable(table3, digits = 1)
+```
+
+## Population benchmark for ages 65 and older
+
+The National Bureau of Statistics reported 166.58 million people aged 65 and older at the end of 2018. Applying the survey prevalence for the same age group to that fixed population gives the comparison reported in the Discussion. The interval reflects survey uncertainty in the estimated prevalence. [2018 Statistical Communiqué, Table 1](https://www.stats.gov.cn/english/PressRelease/201902/t20190228_1651335.html)
+
+```{r benchmark-age-65}
+official_population_m <- 166.58
+rate65 <- subset(table2, group == "Age 65+" & level == "Overall")
+stopifnot(nrow(rate65) == 1L)
+benchmark65 <- data.frame(
+  official_population_m = official_population_m,
+  prevalence_pct = rate65$prev,
+  cases_m = official_population_m * rate65$prev / 100,
+  conditional_lcl_m = official_population_m * rate65$lcl / 100,
+  conditional_ucl_m = official_population_m * rate65$ucl / 100
+)
+save_csv(benchmark65, "external_population_65.csv")
+knitr::kable(benchmark65, digits = 2)
+```
+
+# Table 4: Survey-Weighted Logistic Regression
+
+Model 1 adjusts for age group and gender. Model 2 adds education, residence, region and marital status.
+
+## Models
+
+```{r table-4-models, eval=has_psu}
+# Model 1: age group and gender
+model1 <- svyglm(
+  hp ~ age_group + sex,
+  design = design,
+  family = quasibinomial()
+)
+
+# Model 2: adds education, residence, region, and marital status
+model2 <- svyglm(
+  hp ~ age_group + sex + edu + urban_rural + region + marital,
+  design = design,
+  family = quasibinomial()
+)
+
+# Model 2 with age as a continuous variable (odds ratio per year of age)
+model2_age_continuous <- svyglm(
+  hp ~ age + sex + edu + urban_rural + region + marital,
+  design = design,
+  family = quasibinomial()
+)
+```
+
+```{r table-4-odds-ratios, eval=has_psu}
+# Odds ratios with 95% CIs from exponentiating the limits on the log-odds scale
+odds_ratio_table <- function(fit, label) {
+  est <- summary(fit)$coefficients
+  ci <- confint(fit)
+  out <- data.frame(
+    model = label,
+    term = rownames(est),
+    OR = exp(est[, "Estimate"]),
+    lcl = exp(ci[, 1]),
+    ucl = exp(ci[, 2]),
+    p = est[, "Pr(>|t|)"],
+    row.names = NULL
+  )
+  out[out$term != "(Intercept)", ]
+}
+
+table4 <- rbind(
+  odds_ratio_table(model1, "Model 1: age group + sex"),
+  odds_ratio_table(model2, "Model 2: fully adjusted"),
+  odds_ratio_table(model2_age_continuous, "Model 2b: age continuous")
+)
+
+save_csv(table4, "table4_models.csv")
+format_wald <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+model_columns <- function(rows) {
+  data.frame(term = rows$term, OR_CI = sprintf("%.2f (%.2f–%.2f)", rows$OR, rows$lcl, rows$ucl),
+             p = format_wald(rows$p))
+}
+m1_table <- model_columns(table4[table4$model == "Model 1: age group + sex", ])
+m2_table <- model_columns(table4[table4$model == "Model 2: fully adjusted", ])
+table4_display <- left_join(m2_table, m1_table, by = "term", suffix = c("_M2", "_M1")) %>%
+  select(term, OR_CI_M1, p_M1, OR_CI_M2, p_M2)
+table4_display[is.na(table4_display)] <- "—"
+save_csv(table4_display, "table4_display.csv")
+knitr::kable(table4_display, caption = "Models 1 and 2. P-values are coefficient-level design-adjusted Wald t tests.")
+```
+
+## Age-by-gender interaction
+
+The interaction is tested by adding the product term to Model 2. The odds ratio for women compared with men within each age group is taken from that same model. `model3_nested` is `model3` written with one gender coefficient per age group, so those four coefficients are the gender-specific log odds ratios directly; the two fits are identical.
+
+```{r table-4-interaction, eval=has_psu}
+model3 <- svyglm(
+  hp ~ age_group * sex + edu + urban_rural + region + marital,
+  design = design,
+  family = quasibinomial()
+)
+
+interaction_test <- regTermTest(model3, ~age_group:sex, method = "Wald")
+
+model3_nested <- svyglm(
+  hp ~ age_group + age_group:sex + edu + urban_rural + region + marital,
+  design = design,
+  family = quasibinomial()
+)
+
+# Same model, different parameterisation
+stopifnot(isTRUE(all.equal(deviance(model3), deviance(model3_nested))))
+
+sex_or_by_age_group <- odds_ratio_table(model3_nested, "Model 3: Model 2 + age group x sex") %>%
+  filter(grepl(":sexFemale", term, fixed = TRUE)) %>%
+  mutate(age_group = sub("age_group", "", sub(":sexFemale", "", term, fixed = TRUE))) %>%
+  select(model, age_group, OR, lcl, ucl, p)
+
+save_csv(sex_or_by_age_group, "table4_sex_or_by_age_group.csv")
+
+save_csv(data.frame(F = as.numeric(interaction_test$Ftest), df1 = interaction_test$df,
+                    df2 = interaction_test$ddf, p = interaction_test$p), "interaction_wald.csv")
+interaction_test
+knitr::kable(sex_or_by_age_group, digits = c(0, 0, 2, 2, 2, 4), row.names = FALSE)
+```
+
+## Goodness of fit
+
+For the primary calculation, we used the group-mean statistic described in Section 3 of Archer and Lemeshow (2006). Respondents were grouped by fitted probability using cut points at cumulative survey-weight deciles. Tied fitted probabilities were kept together, and empty intervals were dropped. With `G` nonempty groups, the vector `M` contains the survey-weighted group means of the observed binary outcome minus its fitted probability. We estimated their full design-based covariance matrix `V` using the county-clustered design. The joint test of zero mean residual in all groups uses `W = M' V^{-1} M` and `F = W (f - G + 2) / (f G)`, with `G - 1` and `f - G + 2` degrees of freedom. Here `f` is the survey design degrees of freedom. [Archer and Lemeshow (2006), Section 3](https://doi.org/10.1177/1536867X0600600106).
+
+```{r goodness-of-fit}
+group_mean_gof <- function(fit, design, model_name, requested_groups = 10L) {
+  p_hat <- as.numeric(fitted(fit))
+  w <- as.numeric(weights(design))
+  stopifnot(
+    identical(rownames(model.frame(fit)), rownames(design$variables)),
+    length(p_hat) == length(w), all(is.finite(p_hat)),
+    all(is.finite(w)), all(w > 0), requested_groups >= 2,
+    requested_groups == as.integer(requested_groups)
+  )
+
+  # Keep tied fitted probabilities together in the risk groups.
+  probs <- seq_len(requested_groups - 1L) / requested_groups
+  ord <- order(p_hat)
+  cumulative_weight <- cumsum(w[ord]) / sum(w)
+  weighted_cuts <- vapply(probs, function(q) {
+    p_hat[ord][which(cumulative_weight >= q)[1]]
+  }, numeric(1))
+  risk_groups <- function(cuts) {
+    droplevels(cut(p_hat, breaks = unique(c(-Inf, cuts, Inf))))
+  }
+
+  design$variables$gof_group <- risk_groups(weighted_cuts)
+  design$variables$fitted_p <- p_hat
+  design$variables$gof_residual <- design$variables$hp - p_hat
+  G <- nlevels(design$variables$gof_group)
+  f <- degf(design)
+  df2 <- f - G + 2
+  stopifnot(G >= 2, df2 > 0)
+
+  # Primary method: test the full vector of survey-weighted mean residuals.
+  residual_means <- svyby(~gof_residual, ~gof_group, design, svymean, covmat = TRUE)
+  M <- as.numeric(coef(residual_means))
+  V <- vcov(residual_means)
+  if (qr(V)$rank < G) {
+    stop("The group-mean residual covariance matrix is singular for ", model_name)
+  }
+  direct_W <- as.numeric(crossprod(M, solve(V, M)))
+
+  # Calibration on the same risk groups as the primary test.
+  calibration <- svyby(~hp + fitted_p, ~gof_group, design, svymean)
+  group <- design$variables$gof_group
+  by_group <- data.frame(
+    model = model_name,
+    group = seq_len(G),
+    n = as.integer(table(group)),
+    weight_share_pct = 100 * as.numeric(tapply(w, group, sum)) / sum(w),
+    observed_pct = 100 * calibration$hp,
+    fitted_pct = 100 * calibration$fitted_p,
+    observed_minus_fitted_pp = 100 * (calibration$hp - calibration$fitted_p)
+  )
+  F_stat <- direct_W * df2 / (f * G)
+  test <- data.frame(model = model_name, groups = G, W = direct_W, F = F_stat,
+                     df1 = G - 1L, df2 = df2, p = pf(F_stat, G - 1L, df2, lower.tail = FALSE))
+  list(test = test, by_group = by_group)
+}
+
+models <- list("Model 1" = model1, "Model 2" = model2, "Model 3" = model3)
+gof <- lapply(names(models), function(label) group_mean_gof(models[[label]], design, label))
+gof_summary <- bind_rows(lapply(gof, function(x) x$test))
+gof_by_group <- bind_rows(lapply(gof, function(x) x$by_group))
+save_csv(gof_summary, "table4_group_mean_fit.csv")
+save_csv(gof_by_group, "table4_gof_direct_by_group.csv")
+knitr::kable(gof_summary, digits = 5)
+knitr::kable(gof_by_group, digits = 2)
+```
+
+# Table 5: Perceived Hearing Function and Hearing-Aid Use
+
+```{r table-5}
+tab_srh <- svytable(~srh + hp, design)
+counts_srh <- table(dat45$srh, dat45$hp)
+
+table5 <- data.frame(
+  self_rated = rownames(tab_srh),
+  n_no_hearing_problem = as.integer(counts_srh[, "0"]),
+  n_hearing_problem = as.integer(counts_srh[, "1"]),
+  pct_of_all = 100 * as.numeric(prop.table(svytable(~srh, design))),
+  row_pct_hearing_problem = 100 * as.numeric(prop.table(tab_srh, margin = 1)[, "1"]),
+  col_pct_no_hearing_problem = 100 * as.numeric(prop.table(tab_srh, margin = 2)[, "0"]),
+  col_pct_hearing_problem = 100 * as.numeric(prop.table(tab_srh, margin = 2)[, "1"])
+)
+
+table5_test <- svychisq(~srh + hp, design)
+
+save_csv(table5, "table5_selfrated_by_hp.csv")
+knitr::kable(table5, digits = 1)
+table5_test
+```
+
+```{r table-5-fair-or-poor}
+# Respondents with a missing self-rating are excluded from every denominator here
+design_srh <- subset(design, !is.na(srh))
+design_srh60 <- subset(design_srh, age >= 60)
+
+fair_or_poor_summary <- data.frame(
+  statistic = c(
+    "Fair or poor, age 45+",
+    "Poor, age 45+",
+    "Fair or poor without a hearing problem, age 45+",
+    "Poor without a hearing problem, age 45+",
+    "Fair or poor, age 60+",
+    "Poor, age 60+"
+  ),
+  pct = 100 * c(
+    coef(svymean(~fair_or_poor, design_srh))[[1]],
+    coef(svymean(~poor, design_srh))[[1]],
+    coef(svymean(~I(fair_or_poor == 1 & hp == 0), design_srh))[[2]],
+    coef(svymean(~I(poor == 1 & hp == 0), design_srh))[[2]],
+    coef(svymean(~fair_or_poor, design_srh60))[[1]],
+    coef(svymean(~poor, design_srh60))[[1]]
+  )
+)
+
+save_csv(fair_or_poor_summary, "table5_fair_or_poor_summary.csv")
+knitr::kable(fair_or_poor_summary, digits = 1)
+```
+
+```{r hearing-aid-use}
+# Respondents with missing hearing-aid information are excluded
+design_aid <- subset(design, !is.na(hearing_aid))
+
+aid_overall <- svymean(~hearing_aid, design_aid)
+aid_by_hp <- svyby(~hearing_aid, ~hp, design_aid, svymean, vartype = "ci")
+
+hearing_aid_use <- data.frame(
+  hearing_problem = c("No", "Yes", "All"),
+  n_users = c(
+    sum(dat45$hearing_aid[dat45$hp == 0] == 1, na.rm = TRUE),
+    sum(dat45$hearing_aid[dat45$hp == 1] == 1, na.rm = TRUE),
+    sum(dat45$hearing_aid == 1, na.rm = TRUE)
+  ),
+  n_with_data = c(
+    sum(!is.na(dat45$hearing_aid[dat45$hp == 0])),
+    sum(!is.na(dat45$hearing_aid[dat45$hp == 1])),
+    sum(!is.na(dat45$hearing_aid))
+  ),
+  pct = 100 * c(aid_by_hp$hearing_aid, coef(aid_overall)[[1]]),
+  lcl = 100 * c(aid_by_hp$ci_l, confint(aid_overall)[1]),
+  ucl = 100 * c(aid_by_hp$ci_u, confint(aid_overall)[2])
+)
+
+save_csv(hearing_aid_use, "hearing_aid_use.csv")
+knitr::kable(hearing_aid_use, digits = 2)
+```
+
+# Sensitivity Analysis
+
+## Comparison with the two-item definition used by Xu et al.
+
+We applied hearing-aid use or fair/poor self-rated hearing to the primary study cohort. A positive response to either item establishes a case. When neither item is positive and one is missing, the outcome is undetermined. [Xu et al., section 2.3](https://doi.org/10.1371/journal.pone.0310953)
+
+```{r xu-hearing-comparison}
+xu_design <- update(design, xu_case = as.integer(fair_or_poor == 1 | hearing_aid == 1))
+xu_valid <- subset(xu_design, !is.na(xu_case))
+xu_summary <- prevalence_overall(xu_valid, "Xu two-item definition", outcome = "xu_case")
+xu_summary$unweighted_percent <- 100 * xu_summary$cases / xu_summary$n
+xu_summary$missing <- nrow(xu_design$variables) - xu_summary$n
+xu_summary$fair_poor_cases <- sum(xu_design$variables$fair_or_poor == 1, na.rm = TRUE)
+xu_summary$additional_cases_with_hearing_aid <- xu_summary$cases - xu_summary$fair_poor_cases
+save_csv(xu_summary, "xu_two_item_prevalence.csv")
+knitr::kable(xu_summary, digits = 2)
+```
+
+## S1: respondents asked DA005 in 2018 only
+
+This sensitivity analysis uses only respondents who answered DA005 in 2018.
+
+```{r sensitivity-s1}
+design_asked <- svydesign(
+  id = ~county,
+  weights = ~INDV_weight_ad2,
+  data = asked45
+)
+
+sensitivity_s1 <- rbind(
+  prevalence_overall(design_asked, "", outcome = "hp_asked_2018"),
+  prevalence_by(design_asked, "age_group", outcome = "hp_asked_2018"),
+  prevalence_by(design_asked, "sex", outcome = "hp_asked_2018")
+)
+
+s1_total <- svytotal(~hp_asked_2018, design_asked)
+sensitivity_s1_total <- data.frame(
+  cases_M = coef(s1_total)[[1]] / 1e6,
+  lcl_M = confint(s1_total)[1] / 1e6,
+  ucl_M = confint(s1_total)[2] / 1e6
+)
+
+save_csv(sensitivity_s1, "sens_S1_asked_2018_only.csv")
+save_csv(sensitivity_s1_total, "sens_S1_asked_2018_only_total.csv")
+knitr::kable(sensitivity_s1, digits = c(0, 0, 0, 0, 1, 1, 1))
+sensitivity_s1_total
+```
+
+```{r sensitivity-s1-model, eval=has_psu}
+# Model 2 refitted on the S1 definition, to compare the associations
+model2_asked <- svyglm(
+  hp_asked_2018 ~ age_group + sex + edu + urban_rural + region + marital,
+  design = design_asked,
+  family = quasibinomial()
+)
+
+sensitivity_s1_model <- odds_ratio_table(model2_asked, "S1: asked DA005 in 2018 only, fully adjusted")
+
+save_csv(sensitivity_s1_model, "sens_S1_model.csv")
+knitr::kable(sensitivity_s1_model, digits = c(0, 0, 2, 2, 2, 4), row.names = FALSE)
+```
+
+## S2: fixed confirmation probability for carried-forward reports
+
+For each carried-forward positive report, we drew a binary status using the observed confirmation proportion among re-asked respondents. Positive draws retained the earlier status, and negative draws reclassified the report as negative. All respondents remained in the survey design. We used the same probability in all 50 draws and estimated prevalence and population burden for each set of outcomes. The variance combines the mean within-draw sampling variance and (1 + 1/50) times the between-draw variance.
+
+```{r sensitivity-s2}
+n_confirmed <- sum(dat45$route == "Prior-wave report, confirmed in DA006_W4")
+n_denied <- sum(dat45$route == "Prior-wave report, denied in DA006_W4")
+p_confirm <- n_confirmed / (n_confirmed + n_denied)
+
+c(confirmed = n_confirmed, denied = n_denied, confirmation_rate = p_confirm)
+
+set.seed(20261021)
+n_draws <- 50
+carried_rows <- which(dat45$carried_forward == 1)
+
+draws <- sapply(seq_len(n_draws), function(i) {
+  hp_draw <- dat45$hp
+  hp_draw[carried_rows] <- rbinom(length(carried_rows), 1, p_confirm)
+  design_draw <- svydesign(
+    id = ~county,
+    weights = ~INDV_weight_ad2,
+    data = dat45 %>% mutate(hp_draw = hp_draw)
+  )
+  fit_mean <- svymean(~hp_draw, design_draw)
+  fit_total <- svytotal(~hp_draw, design_draw)
+  c(coef(fit_mean), SE(fit_mean)^2, coef(fit_total), SE(fit_total)^2)
+})
+
+draw_summary <- data.frame(
+  draw = seq_len(n_draws),
+  prevalence = as.numeric(draws[1, ]),
+  var_prevalence = as.numeric(draws[2, ]),
+  cases_million = as.numeric(draws[3, ]) / 1e6,
+  var_cases_million = as.numeric(draws[4, ]) / 1e12
+)
+save_csv(draw_summary, "s2_draws.csv")
+
+# Conditional variance with the confirmation probability held fixed
+prev_mean <- mean(draws[1, ])
+prev_var <- mean(draws[2, ]) + (1 + 1 / n_draws) * var(draws[1, ])
+total_mean <- mean(draws[3, ])
+total_var <- mean(draws[4, ]) + (1 + 1 / n_draws) * var(draws[3, ])
+
+sensitivity_s2 <- data.frame(
+  analysis = "S2: fixed confirmation probability",
+  confirmation_probability = p_confirm,
+  respondents_reasked = n_confirmed + n_denied,
+  respondents_carried_forward = length(carried_rows),
+  draws = n_draws,
+  prev = 100 * prev_mean,
+  conditional_lcl = 100 * (prev_mean - 1.96 * sqrt(prev_var)),
+  conditional_ucl = 100 * (prev_mean + 1.96 * sqrt(prev_var)),
+  cases_M = total_mean / 1e6,
+  conditional_cases_lcl_M = (total_mean - 1.96 * sqrt(total_var)) / 1e6,
+  conditional_cases_ucl_M = (total_mean + 1.96 * sqrt(total_var)) / 1e6
+)
+
+save_csv(sensitivity_s2, "sens_S2_fixed_probability.csv")
+knitr::kable(
+  sensitivity_s2[, c("prev", "conditional_lcl", "conditional_ucl", "cases_M",
+                     "conditional_cases_lcl_M", "conditional_cases_ucl_M")],
+  digits = 1,
+  col.names = c("Prevalence (%)", "Lower 95% (%)", "Upper 95% (%)",
+                "Adults (millions)", "Lower 95% (millions)", "Upper 95% (millions)"),
+  caption = "Prevalence and population burden under the fixed-probability scenario, with conditional 95% intervals."
+)
+```
+
+These intervals include survey sampling variation and variation in individual reclassifications. They condition on the fixed probability estimated among re-asked respondents and the assumption that it applies to the carried-forward group. Uncertainty in estimating the probability and in transferring it to that group lies outside these intervals.
+
+# Figures
+
+```{r figure-theme}
+figure_theme <- theme_classic(base_size = 11) + theme(legend.position = "bottom")
+
+save_figure <- function(plot, name, width, height) {
+  if (write_outputs) {
+    ggsave(file.path(figures_dir, paste0(name, ".tif")), plot, device = "tiff",
+           width = width, height = height, dpi = 300, compression = "lzw")
+    ggsave(file.path(figures_dir, paste0(name, ".png")), plot,
+           width = width, height = height, dpi = 300)
+  }
+  plot
+}
+```
+
+```{r figure-1}
+fig1_data <- table2 %>%
+  filter(group == "age_group") %>%
+  mutate(level = factor(level, levels = levels(dat45$age_group)))
+
+fig1 <- ggplot(fig1_data, aes(level, prev)) +
+  geom_col(fill = "grey55", width = 0.65) +
+  geom_errorbar(aes(ymin = lcl, ymax = ucl), width = 0.2) +
+  geom_text(aes(y = ucl + 1.5, label = sprintf("%.1f%%", prev)), size = 3.3) +
+  labs(x = "Age group (years)", y = "Weighted prevalence (%)") +
+  figure_theme
+
+save_figure(fig1, "Fig1", width = 5, height = 4)
+```
+
+```{r figure-2}
+fig2_data <- table2 %>%
+  filter(group == "age_sex") %>%
+  mutate(
+    age_group = factor(sub(" .*$", "", level), levels = levels(dat45$age_group)),
+    sex = sub("^.* ", "", level)
+  )
+
+fig2 <- ggplot(fig2_data, aes(age_group, prev, fill = sex)) +
+  geom_col(position = position_dodge(0.7), width = 0.65) +
+  geom_errorbar(aes(ymin = lcl, ymax = ucl), position = position_dodge(0.7), width = 0.2) +
+  scale_fill_manual(values = c("grey35", "grey70")) +
+  labs(x = "Age group (years)", y = "Weighted prevalence (%)", fill = NULL) +
+  figure_theme
+
+save_figure(fig2, "Fig2", width = 5.5, height = 4)
+```
+
+```{r figure-3}
+fig3_data <- table3 %>%
+  filter(group %in% levels(dat45$age_group)) %>%
+  mutate(group = factor(group, levels = levels(dat45$age_group)))
+
+fig3 <- ggplot(fig3_data, aes(group, cases_M)) +
+  geom_col(fill = "grey55", width = 0.65) +
+  geom_errorbar(aes(ymin = lcl_M, ymax = ucl_M), width = 0.2) +
+  geom_text(aes(y = ucl_M + 1.5, label = sprintf("%.1f", cases_M)), size = 3.3) +
+  labs(x = "Age group (years)", y = "Adults with self-reported hearing problems (millions)") +
+  figure_theme
+
+save_figure(fig3, "Fig3", width = 5, height = 4)
+```
+
+```{r figure-4, eval=has_psu}
+fig4_labels <- c(
+  "age_group55-64" = "55-64 vs 45-54",
+  "age_group65-74" = "65-74 vs 45-54",
+  "age_group75+" = "75+ vs 45-54",
+  "sexFemale" = "Female vs male",
+  "eduPrimary school or less" = "Primary or less vs none",
+  "eduMiddle school" = "Middle school vs none",
+  "eduHigh school or above" = "High school+ vs none",
+  "urban_ruralRural" = "Rural vs urban",
+  "regionCentral" = "Central vs East",
+  "regionWest" = "West vs East",
+  "regionNortheast" = "Northeast vs East",
+  "maritalSeparated or divorced" = "Separated/divorced vs married",
+  "maritalWidowed" = "Widowed vs married",
+  "maritalNever married" = "Never married vs married"
+)
+
+fig4_data <- table4 %>%
+  filter(model == "Model 2: fully adjusted") %>%
+  mutate(label = unname(fig4_labels[term]))
+
+stopifnot(!anyNA(fig4_data$label))
+
+fig4_data <- fig4_data %>%
+  mutate(label = factor(label, levels = rev(label)))
+
+fig4 <- ggplot(fig4_data, aes(OR, label)) +
+  geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_errorbarh(aes(xmin = lcl, xmax = ucl), height = 0.25) +
+  geom_point(size = 2.2) +
+  scale_x_log10(breaks = c(0.5, 1, 2, 4, 8)) +
+  labs(x = "Adjusted odds ratio (95% CI, log scale)", y = NULL) +
+  theme_classic(base_size = 11)
+
+save_csv(fig4_data %>% select(label, OR, lcl, ucl, p), "fig4_data.csv")
+save_figure(fig4, "Fig4", width = 6, height = 4.5)
+```
+
+# Additional model-fit diagnostic reported in the reviewer response
+
+The county-clustered CCHS diagnostic uses ordinary quantiles of fitted risk, then tests the between-group contrasts in a survey regression of response residuals. It uses the same fitted outcome models, participants, weights and county clusters as the main analysis. [CCHS performance example](https://ehsanx.github.io/EpiMethods/surveydata5.html#additional-function)
+
+```{r cchs-fit-check}
+cchs_check <- function(fit, design, model_label) {
+  dat <- design$variables
+  stopifnot(identical(rownames(dat), rownames(model.frame(fit))))
+  predicted <- as.numeric(fitted(fit))
+  cuts <- c(-Inf, quantile(predicted, seq(.1, .9, by = .1), names = FALSE), Inf)
+  dat$risk_group <- droplevels(cut(predicted, cuts + seq_along(cuts) * .Machine$double.eps))
+  dat$response_residual <- as.numeric(residuals(fit, type = "response"))
+  dat$single_stratum <- 1L
+  residual_design <- svydesign(
+    id = ~county, strata = ~single_stratum, weights = ~INDV_weight_ad2, data = dat, nest = TRUE
+  )
+  residual_fit <- svyglm(response_residual ~ risk_group, residual_design)
+  test <- regTermTest(residual_fit, ~risk_group)
+  data.frame(model = model_label, groups = nlevels(dat$risk_group),
+             F = as.numeric(test$Ftest), df1 = test$df, df2 = test$ddf, p = test$p)
+}
+
+cchs_summary <- do.call(rbind, lapply(names(models), function(label) {
+  cchs_check(models[[label]], design, label)
+}))
+save_csv(cchs_summary, "reviewer_response_cchs_gof.csv")
+knitr::kable(cchs_summary, digits = 4)
+```
+
+# Session Information
+
+```{r session-info}
+session_details <- sessionInfo()
+# Package versions and library names document the computing environment.
+for (library_name in intersect(c("BLAS", "LAPACK"), names(session_details))) {
+  if (is.character(session_details[[library_name]])) {
+    session_details[[library_name]] <- basename(session_details[[library_name]])
+  }
+}
+session_details
+```

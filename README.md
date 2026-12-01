@@ -1,95 +1,25 @@
-# CHARLS Hearing Prevalence Analysis
+# CHARLS hearing-problem prevalence analysis
 
-This repository contains analysis code for the manuscript:
+This repository contains the R Markdown analysis for *Prevalence and Population Burden of Self-Reported Hearing Problems among Middle-Aged and Older Adults in China*. It reconstructs hearing-problem status from the 2018 questionnaire routing, applies the individual cross-sectional survey weights, and accounts for county-level clustering.
 
-**Prevalence and Population Burden of Self-Reported Hearing Problems among Middle-Aged and Older Adults in China: A Nationally Representative Study**
+## Data and software
 
-The analysis uses 2018 data from the China Health and Retirement Longitudinal Study (CHARLS). The CHARLS source data are not included in this repository because the authors are not permitted to redistribute the original data files.
+Use your registered CHARLS account to obtain the original Stata files. Keep the four Wave 4 (2018) files together in one directory: `Demographic_Background.dta`, `Health_Status_and_Functioning.dta`, `Sample_Infor.dta`, and `Weights.dta` (versionID 20200914). The analysis also requires `PSU.dta` from Wave 2 (2013, versionID 20151118) for residence and region. Keep the survey data in a separate local directory. [Wave 4 download](https://charls.charlsdata.com/pages/data/2018-charls-wave4/en.html) · [Wave 2 download](https://charls.charlsdata.com/pages/data/2013-charls-wave2/en.html)
 
-## Repository Contents
+The archived analysis used R 4.5.1, rmarkdown 2.29, knitr 1.50, dplyr 1.1.4, haven 2.5.5, survey 4.4-8, ggplot2 3.5.2, and Pandoc 3.10. To install missing R packages, run `install.packages(c("rmarkdown", "knitr", "dplyr", "haven", "survey", "ggplot2"))`. RStudio includes Pandoc. For a standalone R installation, make Pandoc available to rmarkdown.
 
-- `CHARLS_051626.Rmd`  
-  Main R Markdown analysis script. This is the primary file for reproducing the manuscript tables, survey-weighted prevalence estimates, population burden estimates, regression models, and sensitivity analysis.
+## Run
 
-- `charls_hearing_analysis.ipynb`  
-  Supplemental notebook to reproduce the manuscript figures.
-
-## Data Requirement
-
-Before running the analysis, download the CHARLS 2018 data from the official CHARLS website as a registered user, then place the required `.dta` files in a local folder named:
-
-```text
-CHARLS2018r/
-```
-
-The R Markdown script expects this folder to sit beside `CHARLS_051626.Rmd`.
-
-Required files:
-
-```text
-CHARLS2018r/Demographic_Background.dta
-CHARLS2018r/Health_Status_and_Functioning.dta
-CHARLS2018r/Sample_Infor.dta
-CHARLS2018r/Weights.dta
-```
-
-## R Requirements
-
-The main R Markdown file requires:
+In R, set the working directory to the folder containing `CHARLS_hearing.Rmd`. Substitute absolute paths to your own data in the following command.
 
 ```r
-install.packages(c("dplyr", "survey", "haven", "ggplot2", "rmarkdown"))
+Sys.setenv(
+  CHARLS_DATA_DIR = "/path/to/2018-files",
+  CHARLS_PSU_FILE = "/path/to/2013-files/PSU.dta"
+)
+rmarkdown::render("CHARLS_hearing.Rmd", envir = new.env())
 ```
 
-To render PDF output, a LaTeX installation is also required. For HTML output, `rmarkdown` and Pandoc are required.
+The analysis creates `CHARLS_hearing.html` and exports aggregate CSV tables and 300-dpi TIFF and PNG figures under `outputs/revision_results/`. Each rerun writes to the same output paths. The primary sample contains 17,776 adults aged 45 or older, with 3,730 classified cases. Weighted prevalence is 19.7% (95% CI 18.3–21.2%).
 
-## Running the Analysis
-
-From R or RStudio, open and knit:
-
-```text
-CHARLS_051626.Rmd
-```
-
-Or run from the R console:
-
-```r
-rmarkdown::render("CHARLS_051626.Rmd")
-```
-
-The script reads from `CHARLS2018r/` and writes derived manuscript outputs to:
-
-```text
-outputs/manuscript_results/
-```
-
-These outputs are generated from the analysis code and can be regenerated locally.
-
-Do not commit rendered reports such as `CHARLS_051626.pdf`; they are generated analysis outputs, not reproducibility code.
-
-## Analysis Overview
-
-The main R Markdown workflow:
-
-1. Loads CHARLS health, demographic, sample information, and weight files.
-2. Merges records by `ID`, `householdID`, and `communityID`.
-3. Drops records missing hearing-problem status or birth year.
-4. Restricts the analytic sample to adults aged 45 years or older.
-5. Estimates survey-weighted hearing-problem prevalence and population burden.
-6. Produces manuscript table outputs, regression models, and sensitivity analysis.
-
-## Repository and Data Privacy
-
-This repository is intended to share reproducible analysis code only. The raw CHARLS data and locally generated analysis outputs are not included.
-
-The following files and folders are intentionally excluded from version control:
-
-- `CHARLS2018r/`
-- raw `.dta` data files
-- generated outputs in `outputs/`
-- rendered reports such as `CHARLS_051626.pdf`
-- local R workspace files such as `.RData` and `.Rhistory`
-
-## Data Availability Statement
-
-CHARLS data are publicly available to registered users through the China Health and Retirement Longitudinal Study. Users must obtain the data directly from CHARLS and comply with the CHARLS data-use agreement.
+The report includes the primary Archer–Lemeshow group-mean diagnostic (`table4_group_mean_fit.csv`). The additional county-clustered CCHS diagnostic reported in the reviewer response is in `reviewer_response_cchs_gof.csv`. The 2018 population benchmark for adults aged 65 and older and the comparison with the Xu two-item definition are in `external_population_65.csv` and `xu_two_item_prevalence.csv`, respectively. All four CSVs are under `outputs/revision_results/tables/`.
